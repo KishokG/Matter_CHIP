@@ -54,7 +54,7 @@ discovery:
     - { name: air-purifier,                enabled: true,  modifiers: [ipv6only] }        # chip-air-purifier-app
     - { name: evse,                        enabled: true,  modifiers: [ipv6only] }        # chip-evse-app
     - { name: closure,                     enabled: true,  modifiers: [ipv6only] }        # closure-app
-    - { name: network-manager,             enabled: true,  modifiers: [ipv6only] }        # matter-network-manager-app (TC-ACL-2.x)
+    - { name: network-manager,             enabled: true,  modifiers: [ipv6only] }        # -network-manager-app (TC-ACL-2.x)
     # --- available, disabled by default (flip enabled: true to build) ---
     - { name: air-quality-sensor,          enabled: false, modifiers: [ipv6only] }        # air-quality-sensor-app
     - { name: all-clusters-minimal,        enabled: false, modifiers: [ipv6only] }        # chip-all-clusters-minimal-app
@@ -81,7 +81,7 @@ discovery:
     - { name: terms-and-conditions,        enabled: true, modifiers: [ipv6only] }        # chip-terms-and-conditions-app
     - { name: tv-app,                      enabled: true, modifiers: [ipv6only, no-shell] }        # chip-tv-app
     - { name: tv-casting-app,              enabled: true, modifiers: [ipv6only] }        # chip-tv-casting-app
-    - { name: water-heater,                enabled: true, modifiers: [ipv6only] }        # matter-water-heater-app
+    - { name: water-heater,                enabled: true, modifiers: [ipv6only] }        # -water-heater-app
     - { name: water-leak-detector,         enabled: false, modifiers: [ipv6only] }       # water-leak-detector-app
     - { name: electrical-protection,       enabled: true, modifiers: [ipv6only] }       # electrical-protection-app
 
@@ -111,7 +111,7 @@ chip_tool:
 # ============================================================
 # Python Controller
 #
-# Matter Test Harness builds this (chip-cert-bins Dockerfile) with:
+#  Test Harness builds this (chip-cert-bins Dockerfile) with:
 #   scripts/build_python.sh -m platform -d true --enable_nfc true -i out/python_env
 #
 # build.sh always passes: -m platform -d true -i <install_venv_name>
@@ -158,7 +158,7 @@ google_drive:
   # OPTIONAL: separate Drive folder for TEST-EXECUTION result archives
   # (HTML report + JSON summary + per-test logs, uploaded by
   # upload_test_results.py). Leave empty to reuse folder_id above — pruning of
-  # result archives is name-scoped ("matter-ci-results-*"), so build bundles in
+  # result archives is name-scoped ("-ci-results-*"), so build bundles in
   # the same folder are never touched. Share the folder with the service account.
   results_folder_id: "1NSH10PQiOlnuoLlG6x_sdk9Drl7uCVGG"
   
@@ -182,7 +182,7 @@ google_sheets:
 # Test Execution Settings
 # ============================================================
 storage:
-  # Keep last N test result runs in ~/matter-ci-results/
+  # Keep last N test result runs in ~/-ci-results/
   keep_runs: 10
   # Warn when free disk space drops below this (GB)
   min_free_gb: 10
@@ -204,7 +204,7 @@ test_execution:
   dut_settle_wait: 2
   # For app-pipe tests: max seconds to actively wait for the DUT to create its
   # named-pipe FIFO before starting the python test. The runner requires the pipe
-  # to exist at arg-parse time; the DUT creates it only after its Matter stack
+  # to exist at arg-parse time; the DUT creates it only after its  stack
   # inits (can exceed dut_startup_wait on a slow RPi / heavy app).
   app_pipe_wait: 25
   # For in-test commissioning (--qr-code/--manual-code, e.g. TC-DESC/TC-PS):
@@ -228,7 +228,7 @@ test_execution:
   # the python command — pick a value unlikely to clash with others on the same
   # network. Leave empty ("") to keep whatever the Google Sheet command specifies.
   discriminator: 3822
-  # Log and report output paths (relative to Matter_CI workspace)
+  # Log and report output paths (relative to _CI workspace)
   log_dir: "logs/test_runs"
   report_path: "logs/report.html"
   # admin_storage.json — cleared before each test
@@ -257,7 +257,7 @@ test_execution:
   retry_on_step_failure: 1             # retries if any test step fails
   # PICS file path — used when python command contains --PICS parameter
   # Set to empty string "" to skip PICS injection
-  pics_folder: "/home/ubuntu/Matter_1_7_SVE_PICS_XML_For_RPI"    # e.g. "config/pics/all-clusters.yaml"
+  pics_folder: "/home/ubuntu/Matter_1_7_Final_PICS_XML_For_RPI"    # e.g. "config/pics/all-clusters.yaml"
 
 # ============================================================
 # YAML certification tests (NEW — additive to the Python suite)
