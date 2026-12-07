@@ -190,6 +190,46 @@ def count_steps(log_text: str) -> dict:
     }
 
 
+def step_threshold_verdict(passed_steps: int, total_steps: int, skipped_steps: int,
+                           pass_threshold: float, log_hint: str = "the Ctrl Log"
+                           ) -> tuple[str, str]:
+    """Verdict for a run that otherwise PASSED, judged on its step counts — the ONE
+    rule shared by every engine (native Python, native YAML, TH-CLI Python + YAML):
+      • no skipped steps                    → PASS (clean)
+      • every step skipped (0 passed)       → RERUN
+      • passed/total ≥ pass_threshold       → PASS  (skips tolerated)
+      • passed/total <  pass_threshold      → PASS* (partial)
+    We do NOT assume skips are caused by missing PICS — a step can skip for a
+    PICS/feature guard, an unmet precondition, or another reason.
+    Returns (status, reason); reason is "" for a clean PASS."""
+    if total_steps <= 0 or skipped_steps <= 0:
+        return PASS, ""
+    pass_ratio = passed_steps / total_steps
+    pct = round(pass_ratio * 100)
+    thr = round(pass_threshold * 100)
+    if passed_steps == 0:
+        # Nothing actually ran → not a meaningful pass.
+        return RERUN, (
+            f"All {total_steps} step(s) skipped — may be PICS/feature-gated "
+            f"(if the test needs it, set pics_folder), an unsupported "
+            f"feature, or another issue. Check {log_hint}."
+        )
+    if pass_ratio >= pass_threshold:
+        # Enough steps passed → accept as a full PASS; the remaining skips are
+        # tolerated (often DUT-implementation / feature based).
+        return PASS, (
+            f"{passed_steps}/{total_steps} steps passed, {skipped_steps} "
+            f"skipped ({pct}% ≥ {thr}% threshold — skips accepted)."
+        )
+    # Too many skips to be confident → flag as partial.
+    return PASS_WARN, (
+        f"Partial execution: {passed_steps}/{total_steps} steps passed, "
+        f"{skipped_steps} skipped ({pct}% < {thr}% threshold). Skips may be "
+        f"PICS/feature-gated (set pics_folder) or an unmet precondition — "
+        f"check {log_hint} for each skip reason."
+    )
+
+
 def parse_result(log_text: str, exit_code: int = 0,
                  pass_threshold: float = 0.75) -> tuple[str, dict, str]:
     """
@@ -330,35 +370,11 @@ def parse_result(log_text: str, exit_code: int = 0,
         skipped_steps = steps["step_skipped"]
         passed_steps  = steps["step_passed"]
 
-        # ── Step-level skips ────────────────────────────────────────────────
-        # We do NOT assume skips are caused by missing PICS — a step can skip for
-        # a PICS/feature guard, an unmet precondition, or another reason.
+        # ── Step-level skips → shared pass-threshold rule ───────────────────
         if total_steps > 0 and skipped_steps > 0:
-            pass_ratio = passed_steps / total_steps
-            pct = round(pass_ratio * 100)
-            thr = round(pass_threshold * 100)
-
-            if passed_steps == 0:
-                # Nothing actually ran → not a meaningful pass.
-                return RERUN, counts, (
-                    f"All {total_steps} step(s) skipped — may be PICS/feature-gated "
-                    f"(if the test needs it, set pics_folder), an unsupported "
-                    f"feature, or another issue. Check the Ctrl Log."
-                )
-            if pass_ratio >= pass_threshold:
-                # Enough steps passed → accept as a full PASS; the remaining
-                # skips are tolerated (often DUT-implementation / feature based).
-                return PASS, counts, (
-                    f"{passed_steps}/{total_steps} steps passed, {skipped_steps} "
-                    f"skipped ({pct}% ≥ {thr}% threshold — skips accepted)."
-                )
-            # Too many skips to be confident → flag as partial.
-            return PASS_WARN, counts, (
-                f"Partial execution: {passed_steps}/{total_steps} steps passed, "
-                f"{skipped_steps} skipped ({pct}% < {thr}% threshold). Skips may be "
-                f"PICS/feature-gated (set pics_folder) or an unmet precondition — "
-                f"check the Ctrl Log for each 'Skipping' reason."
-            )
+            status, reason = step_threshold_verdict(
+                passed_steps, total_steps, skipped_steps, pass_threshold)
+            return status, counts, reason
 
         # Fallback: no step markers found, but mobly reports test-level skips.
         if total_steps == 0 and counts["skipped"] > 0 and counts["passed"] > 0:
@@ -2319,9 +2335,54 @@ class TestRunner:
         pool  = fresh or cands
         return pool[-1] if pool else None
 
-    def parse_thcli_log(self, text, tc_id, rc, rerr):
-        """TH output log → (status, counts, reason). Verdict from the stable
-        'Test Case/Run Completed [..]' marker; steps from 'Test Step Completed'."""
+    # Steps TH wraps around every test (its own bookkeeping, not test-plan steps).
+    _TH_WRAPPER_STEPS = ("Start Python test", "Show test logs", "Start chip-tool test")
+
+    @staticmethod
+    def _thcli_python_output(text: str) -> str:
+        """Just the Python test's own console output from a TH log: the
+        'PYTHON_TEST | <date> <time> | ' lines, de-prefixed. This is the same mobly
+        output a native run captures, so the native parsers apply to it unchanged.
+        (TH's own commissioning run prints its own unprefixed mobly summary earlier
+        in the log — excluding it keeps that from being mistaken for the test's.)"""
+        return "\n".join(
+            re.sub(r"^PYTHON_TEST \| \S+ \S+ \| ?", "", ln)
+            for ln in (text or "").splitlines() if ln.startswith("PYTHON_TEST |"))
+
+    def _thcli_yaml_steps(self, text: str, status: str) -> dict:
+        """Step counts for a TH-CLI YAML test from TH's own step markers:
+        'Executing Test Step:' (total), 'Test Step Completed [PASSED]' (passed),
+        'Test Step Not Applicable:' (skipped — PICS-gated). TH's wrapper step
+        ('Start chip-tool test') is excluded. A step that was executed but neither
+        passed nor skipped is the failing one."""
+        wr = self._TH_WRAPPER_STEPS
+        total = sum(1 for s in re.findall(r"\| Executing Test Step: ([^\n]*)", text)
+                    if s.strip() not in wr)
+        done = sum(1 for s in re.findall(r"Test Step Completed \[PASSED\]: ([^\n]*)", text)
+                   if s.strip() not in wr)
+        skip = len(re.findall(r"Test Step Not Applicable:", text))
+        failed = max(total - done - skip, 0)
+        if status == FAIL and total and not failed:
+            failed = 1
+        return {"step_total": total, "step_passed": min(done, max(total - skip - failed, 0)),
+                "step_failed": failed, "step_skipped": skip}
+
+    def parse_thcli_log(self, text, tc_id, rc, rerr, kind="python"):
+        """TH output log → (status, counts, reason).
+
+        Verdict: TH's stable 'Test Case/Run Completed [..]' marker is the base.
+        Steps — counted the SAME way as the native engines, so the two reports agree:
+          • Python: native count_steps() on the embedded Python output
+            ('***** Test Step N :' / '**** Skipping: N'). TH's own step markers
+            aren't reliable here (TH maps some tests to a single step), and a bare
+            '\\bSkipping\\b' also matched non-step lines such as IDM-9.1's 71
+            'Skipping command … deny-listed for fuzzing' (+ 'Skipping
+            kICDSendStayActive' in nearly every log).
+          • YAML: TH's step markers (_thcli_yaml_steps).
+        Then the shared rules: a TH PASSED goes through the pass threshold
+        (PASS / PASS* / RERUN); a TH FAILED Python test that actually crashed in
+        setup / with a non-assertion exception becomes ERROR, as native reports it
+        (e.g. TC-PROXR-2.3: 'Error in TC_PROXR_2_3#setup_class')."""
         if not text:
             return ERROR, {}, (rerr or "TH-CLI produced no output log.")[:200]
         m = (re.search(r"Test Case Completed \[([A-Z_]+)\]", text)
@@ -2331,17 +2392,39 @@ class TestRunner:
         # an error (was reported as "No TH verdict" ERROR, e.g. TC-BRBINFO-3.1).
         status  = {"PASSED": PASS, "FAILED": FAIL, "ERROR": ERROR,
                    "CANCELLED": CANCEL, "NOT_APPLICABLE": SKIP}.get(verdict, ERROR)
-        step_pass = len(re.findall(r"Test Step Completed \[PASSED\]", text))
-        step_fail = len(re.findall(r"Test Step Completed \[FAILED\]", text))
-        step_skip = len(re.findall(r"\bSkipping\b", text))
-        counts = {"step_total": step_pass + step_fail + step_skip,
-                  "step_passed": step_pass, "step_failed": step_fail, "step_skipped": step_skip,
-                  "executed": 1, "passed": 1 if status == PASS else 0,
-                  "failed": 1 if status == FAIL else 0, "skipped": 0, "error": 0}
+
+        py_out = "" if kind == "yaml" else self._thcli_python_output(text)
+        if kind == "yaml":
+            steps = self._thcli_yaml_steps(text, status)
+        else:
+            steps = count_steps(py_out)
+
+        # Native-parity verdict for a failed Python test: TH says FAILED for any
+        # non-pass, but native distinguishes a real step FAILURE (assertion) from
+        # an ERROR (setup_class crash, exception, commissioning failure). Only ever
+        # FAIL → ERROR (never softens a TH ERROR), and only when the Python output
+        # is present to judge from. Its reason is also far more specific than TH's.
+        native_reason = ""
+        if py_out and status in (FAIL, ERROR):
+            n_status, _, native_reason = parse_result(
+                py_out, exit_code=0, pass_threshold=self.pass_threshold)
+            if status == FAIL and n_status == ERROR:
+                status = ERROR
+
+        if status == FAIL and kind != "yaml" and steps["step_total"] > 0:
+            # The test stopped at a failing step — count it as failed (as native).
+            steps["step_failed"] = 1
+            steps["step_passed"] = max(
+                steps["step_total"] - steps["step_skipped"] - 1, 0)
+
         reason = ""
-        if status == SKIP:
+        if status == PASS:
+            status, reason = step_threshold_verdict(
+                steps["step_passed"], steps["step_total"], steps["step_skipped"],
+                self.pass_threshold, log_hint="the TH Log")
+        elif status == SKIP:
             reason = "TH reported NOT_APPLICABLE (test does not apply to this DUT/PICS)."
-        elif status != PASS:
+        else:
             pm = re.search(r"problem:\s*(.+)", text)
             # TH's own one-line cause, e.g. "Test Step Error: … Prompt timed out."
             em = re.search(r"Test (?:Suite|Step|Case) Error:\s*(?:Error occurred during "
@@ -2350,10 +2433,16 @@ class TestRunner:
                 reason = pm.group(1).strip()[:200]
             elif em:
                 reason = em.group(1).strip()[:200]
+            elif native_reason:
+                reason = native_reason[:200]
             elif verdict is None:
                 reason = "No TH verdict in log — run may have crashed or timed out."
             else:
                 reason = f"TH-CLI reported {verdict}."
+
+        counts = {**steps,
+                  "executed": 1, "passed": 1 if status in (PASS, PASS_WARN) else 0,
+                  "failed": 1 if status == FAIL else 0, "skipped": 0, "error": 0}
         return status, counts, reason
 
     def _thcli_uses_app_pipe(self, tc):
@@ -2485,7 +2574,8 @@ class TestRunner:
                 pass
         self._record_th_info(th_text)
 
-        status, counts, reason = self.parse_thcli_log(th_text, tc_id, rc, rerr)
+        status, counts, reason = self.parse_thcli_log(
+            th_text, tc_id, rc, rerr, kind=tc.get("type", "python"))
         counts["executed_dut_command"]    = f"DUT app: {app_full or '(none)'}"
         counts["executed_python_command"] = executed
         shown = {k: v for k, v in counts.items()
@@ -2792,6 +2882,15 @@ class TestRunner:
         steps = self._parse_yaml_steps(log_text, status in (PASS, PASS_WARN))
         if steps:
             counts.update(steps)
+            # Same pass-threshold rule as the Python tests: a PASS with skipped
+            # (PICS-gated) steps stays PASS only if ≥ pass_threshold of its steps
+            # passed; below → PASS*, all skipped → RERUN.
+            if status == PASS:
+                status, treason = step_threshold_verdict(
+                    steps["step_passed"], steps["step_total"], steps["step_skipped"],
+                    self.pass_threshold)
+                if treason:
+                    reason = treason + (f" | {reason}" if reason else "")
 
         # A concise, readable per-step view (just the TEST output) written next to
         # the full debug log — the full log is ~6k lines of app/mDNS boot spam.
@@ -3061,6 +3160,72 @@ def generate_report(results: list[dict], cfg: dict = None,
              'stroke="#DC2626" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">'
              '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>')
 
+    # Pass threshold (%) the verdicts were judged with — shown in the Steps legend
+    # and the tile tips. regenerate_report.py passes no cfg → read the repo config.
+    try:
+        _cfg = cfg if cfg is not None else load_config(PROJECT_ROOT / "config" / "build_config.yaml")
+        thr_pct = int(round(float(_cfg["test_execution"].get("pass_threshold_percent", 75))))
+    except Exception:
+        thr_pct = 75
+    thr_pct = min(max(thr_pct, 0), 100)
+
+    # ---- Steps column legend (ⓘ next to the "Steps" header) ----
+    def _lg_sym(inner, cls=""):
+        return f'<span class="lg-sym {cls}">{inner}</span>'
+
+    def _lg_row(sym, name, text):
+        return (f'<div class="lg-row">{sym}<div class="lg-txt"><b>{name}</b>'
+                f'<span>{text}</span></div></div>')
+
+    # A worked example that is true for THIS threshold (out of 10 steps).
+    p_ok = min(max(-(-thr_pct // 10), 1), 9)          # ceil(thr/10): ≥ threshold
+    example = ""
+    if 0 < thr_pct <= 90:
+        example = (f'<div class="lg-ex">e.g. <span class="mono">{CHECK}{p_ok} '
+                   f'⏭{10 - p_ok} Σ10</span> → {p_ok * 10}% ≥ {thr_pct}% → <b>PASS</b>')
+        if p_ok > 1:
+            example += (f'<br>e.g. <span class="mono">{CHECK}{p_ok - 1} ⏭{11 - p_ok} '
+                        f'Σ10</span> → {(p_ok - 1) * 10}% &lt; {thr_pct}% → <b>PASS*</b>')
+        example += "</div>"
+
+    steps_legend = (
+        '<span class="th-help" tabindex="0" aria-label="What the Steps symbols mean">'
+        '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" '
+        'stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/>'
+        '<line x1="12" y1="11" x2="12" y2="16.5"/><circle cx="12" cy="7.6" r=".6" '
+        'fill="currentColor"/></svg>'
+        '<div class="legend-pop" role="tooltip">'
+        '<div class="lg-title">Reading the Steps column</div>'
+        '<div class="lg-sub">Test-plan steps of the test case, counted from its log.</div>'
+        + _lg_row(_lg_sym(f"{CHECK}3"), "Passed",
+                  "Steps that ran and passed.")
+        + _lg_row(_lg_sym(f"{XMARK}1"), "Failed",
+                  "The step the test stopped on. A test ends at its first failing "
+                  "step, so this is 0 or 1.")
+        + _lg_row(_lg_sym("⏭2", "skip"), "Skipped",
+                  "Steps not run: the DUT doesn't support them (PICS / feature off) "
+                  "or a precondition wasn't met. Shown only when there are any.")
+        + _lg_row(_lg_sym("Σ6", "sig"), "Total",
+                  "Passed + failed + skipped. Steps after a failure are never "
+                  "reached, so they are not counted.")
+        + '<div class="lg-sep"></div>'
+        f'<div class="lg-title sm">How skipped steps set the status '
+        f'<span class="lg-thr">threshold {thr_pct}%</span></div>'
+        + _lg_row(badge(PASS), "",
+                  f"No steps skipped, or at least {thr_pct}% of the steps passed "
+                  f"(the remaining skips are accepted).")
+        + _lg_row(badge(PASS_WARN), "",
+                  f"Passed, but fewer than {thr_pct}% of the steps ran — "
+                  f"partial coverage, review the skips.")
+        + _lg_row(badge(RERUN), "",
+                  "Every step was skipped — nothing was actually verified.")
+        + example
+        + '<div class="lg-foot">Hover a number in any row for its meaning. Same rules '
+          'for Python and YAML tests, native and TH-CLI runs (TH-CLI\'s own wrapper '
+          'steps are not counted).</div>'
+        '</div></span>'
+    )
+
     def status_reason(r):
         """Reason string for the report. FAIL/RERUN/ERROR use parse_result's note."""
         status = r["status"]
@@ -3101,10 +3266,13 @@ def generate_report(results: list[dict], cfg: dict = None,
             st_skip = counts.get("skipped", 0); total_v = counts.get("executed", 0)
         else:
             return ""
-        skip_html = (f'<span class="sg skip">⏭{st_skip}</span>' if st_skip else "")
-        return (f'<span class="steps mono"><span class="sg">{CHECK}{st_pass}</span>'
-                f'<span class="sg">{XMARK}{st_fail}</span>{skip_html}'
-                f'<span class="sg sig">Σ{total_v}</span></span>')
+        skip_html = (f'<span class="sg skip" title="{st_skip} skipped (not run — '
+                     f'PICS/feature-gated or precondition not met)">⏭{st_skip}</span>'
+                     if st_skip else "")
+        return (f'<span class="steps mono">'
+                f'<span class="sg" title="{st_pass} passed">{CHECK}{st_pass}</span>'
+                f'<span class="sg" title="{st_fail} failed">{XMARK}{st_fail}</span>{skip_html}'
+                f'<span class="sg sig" title="{total_v} total">Σ{total_v}</span></span>')
 
     # ---- Build table rows ----
     rows_html = ""
@@ -3194,10 +3362,12 @@ def generate_report(results: list[dict], cfg: dict = None,
         ("t-total", "Total", total, "ALL",
          "Total test cases in this run. Click to clear the status filter."),
         ("t-pass", "Passed", passed, "PASS",
-         "All steps executed and passed — clean result."),
+         f"Passed — no steps skipped, or at least {thr_pct}% of the steps passed "
+         f"(remaining skips accepted)."),
         ("t-passw", "Pass*", pass_warn, "PASS*",
-         "Partial — some steps skipped (PICS/feature-gated or an unmet precondition) "
-         "but enough passed to accept. See the Ctrl Log for each skip reason."),
+         f"Partial — passed, but fewer than {thr_pct}% of the steps ran; the rest "
+         f"were skipped (PICS/feature-gated or an unmet precondition). See the log "
+         f"for each skip reason."),
         ("t-fail", "Failed", failed, "FAIL",
          "One or more test steps failed. Check the Reason column and the Ctrl Log."),
         ("t-rerun", "Rerun", rerun, "RERUN",
@@ -3367,7 +3537,65 @@ def generate_report(results: list[dict], cfg: dict = None,
     .ms-item input { accent-color: #4f46e5; width: 15px; height: 15px; }
 
     /* ---- Table ---- */
-    .table-card { background: #fff; border: .5px solid #DDE0EC; border-radius: 12px; margin: 0 32px 20px; overflow: hidden; }
+    /* overflow stays visible so the Steps legend popup isn't clipped when only a
+       row or two is shown; the header's own corners carry the card's rounding. */
+    .table-card { background: #fff; border: .5px solid #DDE0EC; border-radius: 12px; margin: 0 32px 20px; overflow: visible; }
+    thead th:first-child { border-top-left-radius: 12px; }
+    thead th:last-child  { border-top-right-radius: 12px; }
+    tbody tr:last-child td:first-child { border-bottom-left-radius: 12px; }
+    tbody tr:last-child td:last-child  { border-bottom-right-radius: 12px; }
+
+    /* ---- Steps legend (ⓘ next to the "Steps" header) ---- */
+    th.steps-th { position: relative; }
+    .th-help {
+      position: relative; display: inline-flex; align-items: center; justify-content: center;
+      vertical-align: -2px; margin-left: 5px; color: #6b7280; cursor: help; border-radius: 50%;
+      outline: none; transition: color .12s;
+    }
+    .th-help:hover, .th-help:focus-visible { color: #e5e7eb; }
+    .th-help:focus-visible { box-shadow: 0 0 0 2px rgba(129,140,248,.6); }
+    .legend-pop {
+      position: absolute; top: calc(100% + 12px); left: -18px; z-index: 120; width: 372px;
+      background: #0E1120; color: #d1d5db; border: 1px solid #2a3143; border-radius: 10px;
+      padding: 14px 16px 12px; box-shadow: 0 16px 36px rgba(16,24,40,.32);
+      font-size: 12px; line-height: 1.5; font-weight: 400; text-transform: none; letter-spacing: 0;
+      white-space: normal; text-align: left; cursor: default;
+      opacity: 0; visibility: hidden; transform: translateY(-4px);
+      transition: opacity .16s, transform .16s, visibility .16s;
+    }
+    .legend-pop::before {   /* invisible bridge so the pointer can move onto the popup */
+      content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 14px;
+    }
+    .legend-pop::after {
+      content: ""; position: absolute; bottom: 100%; left: 18px;
+      border: 7px solid transparent; border-bottom-color: #0E1120;
+    }
+    .th-help:hover .legend-pop, .th-help:focus .legend-pop, .th-help:focus-within .legend-pop {
+      opacity: 1; visibility: visible; transform: translateY(0);
+    }
+    .lg-title { color: #f3f4f6; font-weight: 700; font-size: 12.5px; display: flex; align-items: center; gap: 8px; }
+    .lg-title.sm { font-size: 11.5px; margin-bottom: 2px; }
+    .lg-sub { color: #8b93a7; font-size: 11.5px; margin: 2px 0 8px; }
+    .lg-thr { margin-left: auto; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px;
+              font-weight: 600; color: #a5b4fc; background: rgba(129,140,248,.14);
+              border: 1px solid rgba(129,140,248,.3); padding: 1px 7px; border-radius: 10px; }
+    .lg-row { display: flex; align-items: flex-start; gap: 11px; padding: 6px 0; }
+    .lg-row + .lg-row { border-top: 1px solid #1b2030; }
+    .lg-row > .pill { flex: 0 0 auto; min-width: 70px; justify-content: center; font-size: 11px; padding: 2px 9px; }
+    .lg-sym {   /* looks exactly like the symbol in a table row */
+      flex: 0 0 54px; display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+      background: #fff; color: #374151; border-radius: 6px; padding: 3px 0;
+      font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; font-weight: 600;
+    }
+    .lg-sym.skip { color: #6b7280; } .lg-sym.sig { color: #6b7280; }
+    .lg-txt { display: flex; flex-direction: column; }
+    .lg-txt b { color: #f3f4f6; font-weight: 600; }
+    .lg-txt b:empty { display: none; }
+    .lg-sep { height: 1px; background: #2a3143; margin: 8px 0 10px; }
+    .lg-ex { margin-top: 8px; padding: 7px 10px; background: #151a2b; border-radius: 7px; color: #9ca3af; font-size: 11.5px; }
+    .lg-ex .mono { color: #e5e7eb; display: inline-flex; align-items: center; gap: 3px; }
+    .lg-ex b { color: #f3f4f6; }
+    .lg-foot { margin-top: 9px; color: #6b7280; font-size: 11px; }
     table { width: 100%; border-collapse: collapse; table-layout: fixed; }
     thead th {
       background: #0E1120; color: #8b93a7; text-transform: uppercase; font-size: 10px; letter-spacing: 1.1px;
@@ -3501,7 +3729,7 @@ def generate_report(results: list[dict], cfg: dict = None,
         <tr>
           <th class="sortable" onclick="sortTable(0,'tcid')">TC ID <span class="arrow">⇅</span></th>
           <th class="sortable" onclick="sortTable(1,'status')">Status <span class="arrow">⇅</span></th>
-          <th>Steps</th>
+          <th class="steps-th">Steps __STEPS_LEGEND__</th>
           <th class="sortable" onclick="sortTable(3,'num')">Time <span class="arrow">⇅</span></th>
           <th>Logs</th>
           <th>Reason / Notes</th>
@@ -3614,6 +3842,7 @@ def generate_report(results: list[dict], cfg: dict = None,
                 .replace("__RUN_TIME__", str(run_time))
                 .replace("__FOOTER_STATUS__", footer_status)
                 .replace("__TILES__", stat_tiles)
+                .replace("__STEPS_LEGEND__", steps_legend)
                 .replace("__CLUSTER_CB__", cluster_checkboxes)
                 .replace("__TOTAL__", str(total))
                 .replace("__ROWS__", rows_html))
