@@ -9,7 +9,7 @@
 # Part of the name is enough if only one app matches (e.g. "lock").
 #
 # Without saving the script first:
-#   curl -fsSL https://raw.githubusercontent.com/KishokG/Matter_CHIP/main/Matter_CI/scripts/get_app.sh | bash -s -- chip-lock-app
+#   curl -fsSL https://raw.githubusercontent.com/KishokG/Matter_CHIP/main/Matter_CI/scripts/get_app.sh | bash -s chip-lock-app
 #
 # The app is saved in the current folder, ready to run on an ARM64 Raspberry Pi.
 # Only the newest few builds are kept on Google Drive.

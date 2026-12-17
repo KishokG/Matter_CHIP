@@ -79,13 +79,27 @@ def load_build_status() -> dict:
     return {}
 
 
-def get_app_command(args: str) -> str:
+def example_app() -> str:
+    """An app that is really in this build, so the emailed command works as is."""
+    apps_dir = get_output_dir() / "apps"
+    names = sorted(f.name for f in apps_dir.glob("*") if f.is_file()) if apps_dir.is_dir() else []
+    if "chip-lock-app" in names:
+        return "chip-lock-app"
+    return names[0] if names else "chip-tool"
+
+
+def get_app_command(args: str, html: bool = False) -> str:
     """One-line command that runs get_app.sh straight from GitHub. Uses the repo
-    and branch this workflow runs from, so it also works before a merge."""
+    and branch this workflow runs from, so it also works before a merge.
+    html=True makes the URL a light-coloured link: mail apps turn a plain URL
+    into a dark blue link, which is unreadable on the dark code block."""
     repo = os.environ.get("GITHUB_REPOSITORY") or "KishokG/Matter_CHIP"
     ref  = os.environ.get("GITHUB_REF_NAME") or "main"
-    return (f"curl -fsSL https://raw.githubusercontent.com/{repo}/{ref}"
-            f"/Matter_CI/scripts/get_app.sh | bash -s -- {args}")
+    url  = f"https://raw.githubusercontent.com/{repo}/{ref}/Matter_CI/scripts/get_app.sh"
+    if html:
+        url = (f'<a href="{url}" style="color:#79C0FF;text-decoration:none">'
+               f'<span style="color:#79C0FF">{url}</span></a>')
+    return f"curl -fsSL {url} | bash -s {args}"
 
 
 # =============================================================================
@@ -223,6 +237,7 @@ def build_html(status: str, cfg: dict, commit: str, branch: str,
     # Single-app download (only when this build's apps were uploaded one by one)
     single_app_section = ""
     if apps_link and status in ("success", "partial"):
+        app = example_app()
         single_app_section = (
             '<div style="margin-bottom:16px">'
             '<div style="font-size:10px;font-weight:600;color:#9CA3AF;'
@@ -233,16 +248,16 @@ def build_html(status: str, cfg: dict, commit: str, branch: str,
             'margin-bottom:10px"><b>Use this if you need only one app</b> (or only '
             'chip-tool). It does not include the Python wheels or install.sh; for '
             'those, download the full bundle above.<br>Run this on the Raspberry Pi, '
-            'replacing <b>chip-lock-app</b> with the app you want.</div>'
+            f'replacing <b>{app}</b> with the app you want.</div>'
             '<div style="background:#0D1117;border-radius:10px;padding:14px 16px;'
             'font-family:Courier New,Courier,monospace;font-size:12px;'
             'line-height:1.9;color:#E6EDF3;white-space:pre-wrap;'
             'overflow-wrap:anywhere;margin-bottom:10px">'
             '<div><span style="color:#7EE787"># download one app from this build</span></div>'
-            f'<div>{get_app_command(f"chip-lock-app {commit}")}</div>'
+            f'<div>{get_app_command(f"{app} {commit}", html=True)}</div>'
             '<div>&nbsp;</div>'
             '<div><span style="color:#7EE787"># see all builds and app names</span></div>'
-            f'<div>{get_app_command("--list")}</div>'
+            f'<div>{get_app_command("-- --list", html=True)}</div>'
             '</div>'
             f'<div style="font-size:13px"><a href="{apps_link}" '
             'style="color:#1a5fa8;font-weight:600">Browse this build\'s apps '
@@ -545,16 +560,17 @@ def build_plain_text(status: str, commit: str, branch: str,
         ]
 
     if apps_link and status in ("success", "partial"):
+        app = example_app()
         lines += [
             "Download a single app:",
             "  Use this if you need only one app (or only chip-tool). It does not",
             "  include the Python wheels or install.sh; for those, download the full",
-            "  bundle above. Replace chip-lock-app with the app you want.",
+            f"  bundle above. Replace {app} with the app you want.",
             "",
-            f"  {get_app_command(f'chip-lock-app {commit}')}",
+            f"  {get_app_command(f'{app} {commit}')}",
             "",
             "  # see all builds and app names",
-            f"  {get_app_command('--list')}",
+            f"  {get_app_command('-- --list')}",
             "",
             f"  This build's apps in Google Drive: {apps_link}",
             "",

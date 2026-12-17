@@ -317,8 +317,8 @@ To get one app on a Raspberry Pi, without any login:
 URL=https://raw.githubusercontent.com/KishokG/Matter_CHIP/main/Matter_CI/scripts/get_app.sh
 
 curl -fsSL $URL | bash -s -- --list                    # builds and apps available
-curl -fsSL $URL | bash -s -- chip-lock-app             # from the latest build
-curl -fsSL $URL | bash -s -- chip-lock-app 412ab5fba   # from a specific build
+curl -fsSL $URL | bash -s chip-lock-app             # from the latest build
+curl -fsSL $URL | bash -s chip-lock-app 412ab5fba   # from a specific build
 ```
 
 The build email has this command ready with that build's commit. A copy of
