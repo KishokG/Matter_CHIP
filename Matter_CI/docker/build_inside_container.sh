@@ -479,6 +479,31 @@ build_python_controller() {
 # =============================================================================
 # STEP 7 — Copy outputs to /output + write manifests
 # =============================================================================
+# Copy a built binary into the bundle WITHOUT its debug symbols, using the same
+# command as the Matter Test Harness (chip-cert-bins Dockerfile). The SDK builds
+# with full debug info by default, which made each app ~100-200 MB and the bundle
+# ~1.35 GB. Only the copy is stripped: the build tree stays intact for incremental
+# builds. A strip failure is not fatal; the unstripped copy is shipped instead.
+# Sets COPIED_SIZE to the size of the file that ships.
+COPIED_SIZE=""
+copy_stripped() {
+    local src="$1" dst="$2" before after
+    cp -f "${src}" "${dst}" || return 1
+    before=$(du -h "${dst}" | cut -f1)
+    # Strip to a temp file so a failed strip can never leave a damaged binary.
+    if strip --strip-unneeded -o "${dst}.stripped" "${dst}" \
+            && chmod --reference="${src}" "${dst}.stripped" \
+            && mv -f "${dst}.stripped" "${dst}"; then
+        after=$(du -h "${dst}" | cut -f1)
+        log "strip $(basename "${dst}"): ${before} → ${after}"
+    else
+        rm -f "${dst}.stripped"
+        warn "strip failed for $(basename "${dst}") — shipping it unstripped (${before})"
+        after="${before}"
+    fi
+    COPIED_SIZE="${after}"
+}
+
 collect_output() {
     banner "Step 7 — Collect Output → ${OUTPUT}"
     cd "${SDK_DIR}"
@@ -492,8 +517,8 @@ collect_output() {
         # distinct in the bundle (e.g. light vs light-data-model-no-unique-id).
         local path="${SDK_DIR}/${bdir}/${bbin}"
         if [[ -f "${path}" ]]; then
-            cp -f "${path}" "${OUTPUT}/apps/${bin}"
-            local sz; sz=$(du -h "${path}" | cut -f1)
+            copy_stripped "${path}" "${OUTPUT}/apps/${bin}"
+            local sz="${COPIED_SIZE}"
             BUILD_SIZE["${name}"]="${sz}"
             ok "app  ${bin} (${sz})"; copied=$((copied+1))
         else
@@ -506,8 +531,8 @@ collect_output() {
     # 7b. chip-tool
     if cfg_bool chip_tool enabled; then
         local ct="${SDK_DIR}/$(cfg_get chip_tool build_dir)/$(cfg_get chip_tool binary_name)"
-        if [[ -f "${ct}" ]]; then cp -f "${ct}" "${OUTPUT}/chip-tool"; \
-             BUILD_SIZE["chip-tool"]=$(du -h "${ct}" | cut -f1); ok "chip-tool copied (${BUILD_SIZE[chip-tool]})"; \
+        if [[ -f "${ct}" ]]; then copy_stripped "${ct}" "${OUTPUT}/chip-tool"; \
+             BUILD_SIZE["chip-tool"]="${COPIED_SIZE}"; ok "chip-tool copied (${BUILD_SIZE[chip-tool]})"; \
         else warn "chip-tool not found at ${ct}"; fi
     fi
 
