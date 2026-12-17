@@ -51,7 +51,7 @@ def _all_owned(service, trashed=None):
     while True:
         resp = service.files().list(
             q=q, spaces="drive",
-            fields="nextPageToken, files(id,name,size,createdTime,trashed,parents)",
+            fields="nextPageToken, files(id,name,size,createdTime,trashed,parents,mimeType)",
             pageSize=1000, pageToken=page).execute()
         files.extend(resp.get("files", []))
         page = resp.get("nextPageToken")
@@ -105,13 +105,31 @@ def cmd_prune(service, cfg, keep):
             service.files().delete(fileId=f["id"]).execute()
             print(f"  🗑  {f['name']} ({_mb(f.get('size',0))})")
 
+    # Single-app folders live only as long as their bundle.
+    owned   = _all_owned(service, trashed=False)
+    bundles = {f["name"] for f in owned}
+    for f in owned:
+        if (_is_app_folder(f, folder_id)
+                and f"matter-sdk-{f['name'][len('apps-'):]}-arm64.tar.gz" not in bundles):
+            service.files().delete(fileId=f["id"]).execute()
+            print(f"  🗑  {f['name']}/ (its bundle is gone)")
+
+
+def _is_app_folder(f, folder_id):
+    """An apps-<branch>-<commit> folder made by upload_artifacts.py."""
+    return (f.get("mimeType") == "application/vnd.google-apps.folder"
+            and f["name"].startswith("apps-")
+            and folder_id in (f.get("parents") or []))
+
 
 def cmd_nuke_orphans(service, cfg):
     folder_id = cfg.get("google_drive", {}).get("folder_id", "")
     if not folder_id:
         sys.exit("[ERROR] google_drive.folder_id not set in config.")
     owned = _all_owned(service, trashed=False)
-    orphans = [f for f in owned if folder_id not in (f.get("parents") or [])]
+    # Files inside the apps-* folders belong to a build, so they aren't orphans.
+    keep = {folder_id} | {f["id"] for f in owned if _is_app_folder(f, folder_id)}
+    orphans = [f for f in owned if not keep & set(f.get("parents") or [])]
     freed = sum(int(f.get("size", 0) or 0) for f in orphans)
     print(f"SA-owned files NOT in folder {folder_id}: {len(orphans)} ({_mb(freed)})")
     for f in orphans:

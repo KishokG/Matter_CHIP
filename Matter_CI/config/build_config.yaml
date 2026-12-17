@@ -152,6 +152,11 @@ google_drive:
   # so a link stays valid until its bundle is pruned. keep_history = how many of
   # the newest bundles to keep = how long an emailed link stays downloadable.
   keep_history: 5
+  # Also upload every app (and chip-tool) as its own file, in an
+  # apps-<branch>-<commit>/ folder next to the bundle, so one app can be
+  # downloaded with scripts/get_app.sh. The folder is deleted together with its
+  # bundle. The tests don't use these files.
+  upload_individual_apps: true
   # Upload only on fully successful builds (all enabled targets built)
   # Set to true to upload even partial builds
   upload_on_partial: true

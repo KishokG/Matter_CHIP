@@ -13,6 +13,7 @@ Usage:
     python3 scripts/notify.py --config config/build_config.yaml
                                --status success|partial|failed
                                --drive-link https://drive.google.com/...
+                               --apps-link  https://drive.google.com/drive/folders/...
                                --run-id 42
                                --run-url https://github.com/...
 """
@@ -78,12 +79,22 @@ def load_build_status() -> dict:
     return {}
 
 
+def get_app_command(args: str) -> str:
+    """One-line command that runs get_app.sh straight from GitHub. Uses the repo
+    and branch this workflow runs from, so it also works before a merge."""
+    repo = os.environ.get("GITHUB_REPOSITORY") or "KishokG/Matter_CHIP"
+    ref  = os.environ.get("GITHUB_REF_NAME") or "main"
+    return (f"curl -fsSL https://raw.githubusercontent.com/{repo}/{ref}"
+            f"/Matter_CI/scripts/get_app.sh | bash -s -- {args}")
+
+
 # =============================================================================
 # HTML Email template
 # =============================================================================
 def build_html(status: str, cfg: dict, commit: str, branch: str,
                drive_link: str, run_url: str, run_id: str,
-               failed_apps: list, passed_apps: list) -> str:
+               failed_apps: list, passed_apps: list,
+               apps_link: str = "") -> str:
 
     date_str    = datetime.now().strftime("%Y-%m-%d %H:%M IST")
     safe_branch = branch.replace("/", "-")
@@ -145,7 +156,11 @@ def build_html(status: str, cfg: dict, commit: str, branch: str,
             '<div style="font-size:10px;font-weight:600;color:#9CA3AF;'
             'text-transform:uppercase;letter-spacing:0.8px;'
             'border-bottom:1px solid #E5E7EB;padding-bottom:8px;'
-            'margin-bottom:14px">Download and install</div>'
+            'margin-bottom:14px">Download the full bundle</div>'
+            '<div style="font-size:13px;color:#4B5563;line-height:1.6;'
+            'margin-bottom:10px"><b>Use this to run the tests or set up a '
+            'Raspberry Pi.</b> It has everything: all the apps, chip-tool, the '
+            'Python wheels and install.sh.</div>'
 
             # Code block wrapper
             '<div style="border-radius:10px;overflow:hidden;'
@@ -204,6 +219,37 @@ def build_html(status: str, cfg: dict, commit: str, branch: str,
             '</a>'
             '</div>'
         )
+
+    # Single-app download (only when this build's apps were uploaded one by one)
+    single_app_section = ""
+    if apps_link and status in ("success", "partial"):
+        single_app_section = (
+            '<div style="margin-bottom:16px">'
+            '<div style="font-size:10px;font-weight:600;color:#9CA3AF;'
+            'text-transform:uppercase;letter-spacing:0.8px;'
+            'border-bottom:1px solid #E5E7EB;padding-bottom:8px;'
+            'margin-bottom:14px">Download a single app</div>'
+            '<div style="font-size:13px;color:#4B5563;line-height:1.6;'
+            'margin-bottom:10px"><b>Use this if you need only one app</b> (or only '
+            'chip-tool). It does not include the Python wheels or install.sh; for '
+            'those, download the full bundle above.<br>Run this on the Raspberry Pi, '
+            'replacing <b>chip-lock-app</b> with the app you want.</div>'
+            '<div style="background:#0D1117;border-radius:10px;padding:14px 16px;'
+            'font-family:Courier New,Courier,monospace;font-size:12px;'
+            'line-height:1.9;color:#E6EDF3;white-space:pre-wrap;'
+            'overflow-wrap:anywhere;margin-bottom:10px">'
+            '<div><span style="color:#7EE787"># download one app from this build</span></div>'
+            f'<div>{get_app_command(f"chip-lock-app {commit}")}</div>'
+            '<div>&nbsp;</div>'
+            '<div><span style="color:#7EE787"># see all builds and app names</span></div>'
+            f'<div>{get_app_command("--list")}</div>'
+            '</div>'
+            f'<div style="font-size:13px"><a href="{apps_link}" '
+            'style="color:#1a5fa8;font-weight:600">Browse this build\'s apps '
+            'in Google Drive</a></div>'
+            '</div>'
+        )
+
     # Actions link section
     actions_section = ""
     if run_url:
@@ -418,6 +464,7 @@ def build_html(status: str, cfg: dict, commit: str, branch: str,
     {failed_section}
     {passed_section}
     {download_section}
+    {single_app_section}
     {actions_section}
 
   </div>
@@ -445,7 +492,8 @@ def build_html(status: str, cfg: dict, commit: str, branch: str,
 
 def build_plain_text(status: str, commit: str, branch: str,
                      drive_link: str, run_url: str, run_id: str,
-                     failed_apps: list, passed_apps: list) -> str:
+                     failed_apps: list, passed_apps: list,
+                     apps_link: str = "") -> str:
     """Plain text fallback for email clients that don't support HTML."""
     file_id = drive_link.split("/d/")[1].split("/")[0] if "/d/" in drive_link else ""
     date_str = datetime.now().strftime("%Y-%m-%d %H:%M IST")
@@ -475,7 +523,10 @@ def build_plain_text(status: str, commit: str, branch: str,
 
     if drive_link and status in ("success", "partial"):
         lines += [
-            "Download & Install:",
+            "Download the full bundle:",
+            "  Use this to run the tests or set up a Raspberry Pi. It has everything:",
+            "  all the apps, chip-tool, the Python wheels and install.sh.",
+            "",
             "  # 1. download the bundle + install the python wheels",
             "  pip3 install gdown --break-system-packages",
             f"  gdown {file_id}",
@@ -490,6 +541,22 @@ def build_plain_text(status: str, commit: str, branch: str,
             "  python3 scripts/checkout_submodules.py --shallow --platform linux",
             "",
             f"  Google Drive link: {drive_link}",
+            "",
+        ]
+
+    if apps_link and status in ("success", "partial"):
+        lines += [
+            "Download a single app:",
+            "  Use this if you need only one app (or only chip-tool). It does not",
+            "  include the Python wheels or install.sh; for those, download the full",
+            "  bundle above. Replace chip-lock-app with the app you want.",
+            "",
+            f"  {get_app_command(f'chip-lock-app {commit}')}",
+            "",
+            "  # see all builds and app names",
+            f"  {get_app_command('--list')}",
+            "",
+            f"  This build's apps in Google Drive: {apps_link}",
             "",
         ]
 
@@ -852,6 +919,8 @@ def main():
     parser.add_argument("--status", default="success",
                         choices=["success", "partial", "failed"])
     parser.add_argument("--drive-link", default="")
+    # Build email: Drive folder with this build's apps as single files.
+    parser.add_argument("--apps-link",  default="")
     parser.add_argument("--run-id",    default="")
     parser.add_argument("--run-url",   default="")
     # Test-execution mode: path to the test_results.json summary.
@@ -923,12 +992,12 @@ def main():
     html_body  = build_html(
         args.status, cfg, commit, branch,
         args.drive_link, args.run_url, args.run_id,
-        failed_apps, passed_apps
+        failed_apps, passed_apps, args.apps_link
     )
     plain_body = build_plain_text(
         args.status, commit, branch,
         args.drive_link, args.run_url, args.run_id,
-        failed_apps, passed_apps
+        failed_apps, passed_apps, args.apps_link
     )
 
     send_email(cfg, subject, html_body, plain_body)

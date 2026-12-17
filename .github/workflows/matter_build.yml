@@ -417,6 +417,7 @@ jobs:
     needs: [plan, build]
     outputs:
       drive_link: ${{ steps.upload.outputs.drive_link }}
+      apps_link:  ${{ steps.upload.outputs.apps_link }}
     if: |
       !cancelled() &&
       needs.build.result == 'success' &&
@@ -454,6 +455,13 @@ jobs:
             # Pass drive link as job output
             echo "drive_link=${DRIVE_LINK}" >> $GITHUB_OUTPUT
           fi
+          # Written only when the apps were also uploaded one by one.
+          if [[ -f Matter_CI/logs/gdrive_apps_link.txt ]]; then
+            APPS_LINK=$(cat Matter_CI/logs/gdrive_apps_link.txt)
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "📱 **Single apps:** ${APPS_LINK}" >> $GITHUB_STEP_SUMMARY
+            echo "apps_link=${APPS_LINK}" >> $GITHUB_OUTPUT
+          fi
 
           rm -f "${GITHUB_WORKSPACE}/Matter_CI/config/service_account.json"
 
@@ -485,6 +493,7 @@ jobs:
           BUILD_STATUS="success"
           # Get drive link from upload-artifacts job output
           DRIVE_LINK="${{ needs.upload-artifacts.outputs.drive_link }}"
+          APPS_LINK="${{ needs.upload-artifacts.outputs.apps_link }}"
 
           # build_status.json is written by the container into ~/matter-output.
           if [[ -f "${MATTER_OUTPUT_DIR}/build_status.json" ]]; then
@@ -512,6 +521,7 @@ jobs:
             --config     Matter_CI/config/build_config.yaml \
             --status     "${BUILD_STATUS}" \
             --drive-link "${DRIVE_LINK}" \
+            --apps-link  "${APPS_LINK}" \
             --run-id     "${{ github.run_number }}" \
             --run-url    "${RUN_URL}" \
             --commit     "${COMMIT}" \

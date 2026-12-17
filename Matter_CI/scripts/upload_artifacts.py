@@ -20,7 +20,18 @@ Upload structure on Google Drive (single folder — no latest/history split):
   ├── LATEST.txt                              ← pointer: newest build's name/commit/link
   ├── matter-sdk-<branch>-<commit>-arm64.tar.gz   ← one file per build, unique name
   ├── matter-sdk-<branch>-<commit>-arm64.tar.gz
-  └── ...                                     ← newest N kept (google_drive.keep_history)
+  ├── ...                                     ← newest N kept (google_drive.keep_history)
+  ├── apps-<branch>-<commit>/                 ← the same build's apps, one file each
+  │   ├── chip-lock-app                         (google_drive.upload_individual_apps)
+  │   ├── chip-tool
+  │   └── ...
+  ├── APPS_INDEX.tsv                          ← every single-app file, read by get_app.sh
+  └── get_app.sh                              ← backup copy of scripts/get_app.sh
+
+Single-app download: scripts/get_app.sh finds the files through LATEST.txt (its
+Drive ID never changes) → APPS_INDEX.tsv → the app. An apps-* folder lives exactly
+as long as its bundle. The tests never use these files, only the bundle, so a
+problem with them is reported as a warning and does not fail the upload.
 
 Each build is uploaded ONCE and its own permanent file ID is what the email's
 `gdown` link uses — a subsequent run never touches that file, so links stay
@@ -460,8 +471,9 @@ def set_description(service, file_id: str, description: str):
     """Set a file's Drive description (used to flag LATEST vs older builds)."""
     service.files().update(fileId=file_id, body={"description": description}).execute()
 
-def upsert_text_file(service, folder_id: str, name: str, content: str):
-    """Create or overwrite a small text file (e.g. LATEST.txt) in the folder."""
+def upsert_text_file(service, folder_id: str, name: str, content: str) -> str:
+    """Create or overwrite a small text file (e.g. LATEST.txt) in the folder.
+    Returns its file ID, which stays the same across updates."""
     tmp = PROJECT_ROOT / "logs" / name
     tmp.write_text(content)
     media = MediaFileUpload(str(tmp), mimetype="text/plain", resumable=False)
@@ -470,10 +482,12 @@ def upsert_text_file(service, folder_id: str, name: str, content: str):
     if existing:
         service.files().update(fileId=existing[0]["id"], media_body=media).execute()
         print(f"[DRIVE] ✅ Updated pointer: {name}")
+        return existing[0]["id"]
     else:
         meta = {"name": name, "parents": [folder_id]}
-        service.files().create(body=meta, media_body=media, fields="id").execute()
+        created = service.files().create(body=meta, media_body=media, fields="id").execute()
         print(f"[DRIVE] ✅ Created pointer: {name}")
+        return created["id"]
 
 def upload_file(service, file_path: Path, folder_id: str) -> str:
     """Upload file to Google Drive folder. Returns file ID."""
@@ -567,9 +581,133 @@ def ensure_space_for_upload(service, folder_id, needed_bytes, name_prefix, margi
               f"{need // mb} MB) — quota may be filled by other data; upload may fail.")
 
 # =============================================================================
+# Single-app files (apps-<branch>-<commit>/ folders, read by get_app.sh)
+# =============================================================================
+APPS_PREFIX     = "apps-"
+APPS_TMP_PREFIX = "uploading-apps-"     # renamed to apps-* once complete
+APPS_INDEX_NAME = "APPS_INDEX.tsv"
+FOLDER_MIME     = "application/vnd.google-apps.folder"
+
+def list_app_folders(service, folder_id: str, prefix: str = APPS_PREFIX) -> list[dict]:
+    """App folders in the builds folder, oldest first."""
+    resp = service.files().list(
+        q=(f"'{folder_id}' in parents and trashed=false and "
+           f"mimeType='{FOLDER_MIME}'"),
+        fields="files(id,name,createdTime)", orderBy="createdTime",
+        pageSize=1000).execute()
+    return [f for f in resp.get("files", []) if f["name"].startswith(prefix)]
+
+def prune_app_folders(service, folder_id: str):
+    """Delete half-finished app folders and those whose bundle no longer exists."""
+    for f in list_app_folders(service, folder_id, APPS_TMP_PREFIX):
+        delete_file(service, f["id"], f["name"])
+    bundles = {f["name"] for f in list_files_in_folder(service, folder_id)}
+    for f in list_app_folders(service, folder_id):
+        build = f["name"][len(APPS_PREFIX):]
+        if f"matter-sdk-{build}-arm64.tar.gz" not in bundles:
+            delete_file(service, f["id"], f["name"])
+
+def write_apps_index(service, folder_id: str) -> str:
+    """Rebuild APPS_INDEX.tsv from the app folders really present on Drive.
+    One line per file, newest build first:
+        commit  branch  build-date  app  file-id  size  md5
+    Returns the index's file ID."""
+    lines = []
+    for folder in reversed(list_app_folders(service, folder_id)):
+        branch, _, commit = folder["name"][len(APPS_PREFIX):].rpartition("-")
+        files = service.files().list(
+            q=f"'{folder['id']}' in parents and trashed=false",
+            fields="files(id,name,size,md5Checksum)", orderBy="name",
+            pageSize=1000).execute().get("files", [])
+        for f in files:
+            lines.append("\t".join([
+                commit, branch, folder["createdTime"][:10], f["name"], f["id"],
+                str(f.get("size", 0)), f.get("md5Checksum", "-")]))
+    index_id = upsert_text_file(service, folder_id, APPS_INDEX_NAME,
+                                "\n".join(lines) + "\n")
+    make_public_link(service, index_id)
+    return index_id
+
+def upload_single_apps(service, folder_id: str, output_dir: Path,
+                       commit: str, branch: str) -> str:
+    """Upload every app + chip-tool as its own file. Returns the folder's link.
+
+    Files go into a temporary folder that gets its final name only when all of
+    them are uploaded, so users never see an incomplete build."""
+    src_apps = output_dir / "apps"
+    files = sorted(f for f in src_apps.glob("*") if f.is_file()) if src_apps.is_dir() else []
+    if (output_dir / "chip-tool").is_file():
+        files.append(output_dir / "chip-tool")
+    if not files:
+        raise RuntimeError(f"no app binaries found in {output_dir}")
+
+    total = sum(f.stat().st_size for f in files)
+    free  = storage_free_bytes(service)
+    if free is not None and free < total * 1.1:
+        raise RuntimeError(f"not enough Drive space ({free // 1_048_576} MB free, "
+                           f"{total // 1_048_576} MB needed)")
+
+    name = f"{APPS_PREFIX}{branch.replace('/', '-')}-{commit}"
+    print(f"\n[DRIVE] Uploading {len(files)} single-app file(s) "
+          f"({total / 1_048_576:.0f} MB) → {name}/")
+    tmp_id = service.files().create(
+        body={"name": f"uploading-{name}", "parents": [folder_id],
+              "mimeType": FOLDER_MIME}, fields="id").execute()["id"]
+    for f in files:
+        media = MediaFileUpload(str(f), mimetype="application/octet-stream",
+                                resumable=True)
+        service.files().create(body={"name": f.name, "parents": [tmp_id]},
+                               media_body=media, fields="id").execute(num_retries=3)
+        print(f"[DRIVE]   ✅ {f.name} ({f.stat().st_size / 1_048_576:.1f} MB)")
+    make_public_link(service, tmp_id)      # files inside inherit the permission
+
+    # Same-commit rebuild: the new folder replaces the old one.
+    for old in list_app_folders(service, folder_id):
+        if old["name"] == name:
+            delete_file(service, old["id"], old["name"])
+    service.files().update(fileId=tmp_id, body={"name": name}).execute()
+    return f"https://drive.google.com/drive/folders/{tmp_id}"
+
+def publish_single_apps(service, gd: dict, folder_id: str, output_dir: Path,
+                        commit: str, branch: str) -> str:
+    """Everything needed for single-app download. Never raises: the bundle is
+    already uploaded and the tests don't depend on this. Returns the index's
+    file ID for LATEST.txt ('' if the index could not be written)."""
+    if not gd.get("upload_individual_apps", False):
+        return ""
+    try:
+        prune_app_folders(service, folder_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"[DRIVE] ⚠️  Could not clean up old app folders (non-fatal): {e}")
+    apps_link = ""
+    try:
+        apps_link = upload_single_apps(service, folder_id, output_dir, commit, branch)
+    except Exception as e:  # noqa: BLE001
+        # ::warning:: shows it on the GitHub run page, not only in the log.
+        print(f"::warning title=Single-app upload failed::Bundle is fine, tests are "
+              f"not affected. Reason: {e}")
+    try:
+        index_id = write_apps_index(service, folder_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"::warning title=Single-app list not written::Bundle is fine, tests are "
+              f"not affected. Reason: {e}")
+        return ""
+    try:
+        upsert_text_file(service, folder_id, "get_app.sh",
+                         (SCRIPT_DIR / "get_app.sh").read_text())
+    except Exception as e:  # noqa: BLE001
+        print(f"[DRIVE] ⚠️  Could not back up get_app.sh (non-fatal): {e}")
+    if apps_link:
+        # For the workflow summary + email. Only written when get_app.sh can find it.
+        (PROJECT_ROOT / "logs" / "gdrive_apps_link.txt").write_text(apps_link)
+        print(f"[DRIVE] 🔗 Single apps: {apps_link}")
+    return index_id
+
+# =============================================================================
 # Upload to Google Drive
 # =============================================================================
-def upload_to_drive(cfg: dict, tar_path: Path, commit: str = "", branch: str = ""):
+def upload_to_drive(cfg: dict, tar_path: Path, output_dir: Path,
+                    commit: str = "", branch: str = ""):
     """
     Single-folder upload: every build is one uniquely-named file in the same
     Drive folder. We email THAT file's own permanent ID, so a link keeps working
@@ -635,6 +773,8 @@ def upload_to_drive(cfg: dict, tar_path: Path, commit: str = "", branch: str = "
     file_id = upload_file(service, tar_path, folder_id)
     link    = make_public_link(service, file_id)
     print(f"[DRIVE] 🔗 Build link (permanent): {link}")
+    # Save link for workflow summary + email (per-build permanent link)
+    (PROJECT_ROOT / "logs" / "gdrive_link.txt").write_text(link)
 
     # ── Flag newest vs older via Drive description ────────────────────────
     set_description(service, file_id,
@@ -648,6 +788,11 @@ def upload_to_drive(cfg: dict, tar_path: Path, commit: str = "", branch: str = "
             except Exception as e:  # noqa: BLE001 — non-fatal cosmetic marking
                 print(f"[DRIVE]   ⚠️  Could not mark {f['name']} as older: {e}")
 
+    # ── Each app as its own file (single-app download) ────────────────────
+    index_id  = publish_single_apps(service, gd, folder_id, output_dir, commit, branch)
+    # get_app.sh reads this line — keep the "Apps index : <id>" format.
+    apps_line = f"Apps index : {index_id}\n" if index_id else ""
+
     # ── Refresh the LATEST.txt pointer so browsers see what's current ─────
     upsert_text_file(
         service, folder_id, "LATEST.txt",
@@ -660,6 +805,7 @@ def upload_to_drive(cfg: dict, tar_path: Path, commit: str = "", branch: str = "
         f"Link   : {link}\n"
         f"\n"
         f"Download: pip3 install gdown --break-system-packages && gdown {file_id}\n"
+        f"{apps_line}"
     )
 
     # (Pruning happens BEFORE the upload above — see the prune-before block.)
@@ -667,10 +813,6 @@ def upload_to_drive(cfg: dict, tar_path: Path, commit: str = "", branch: str = "
     print(f"\n[DRIVE] ✅ Upload complete!")
     print(f"[DRIVE]    Build  : {link}")
     print(f"[DRIVE]    Folder : https://drive.google.com/drive/folders/{folder_id}")
-
-    # Save link for workflow summary + email (per-build permanent link)
-    link_file = PROJECT_ROOT / "logs" / "gdrive_link.txt"
-    link_file.write_text(link)
 
 # =============================================================================
 # Main
@@ -713,7 +855,7 @@ def main():
 
     # Upload to Google Drive (single folder; email uses the per-build ID)
     commit, branch = get_build_info(output_dir)
-    upload_to_drive(cfg, tar_path, commit=commit, branch=branch)
+    upload_to_drive(cfg, tar_path, output_dir, commit=commit, branch=branch)
 
 if __name__ == "__main__":
     main()

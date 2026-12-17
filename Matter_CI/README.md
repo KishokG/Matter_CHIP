@@ -223,6 +223,7 @@ python_controller:           # matches TH build_python.sh flags
 google_drive:
   folder_id: "<Drive folder id, shared with the service account>"
   keep_history: 10           # newest N bundles kept = how long an email link lives
+  upload_individual_apps: true  # also upload each app as its own file (get_app.sh)
   upload_on_partial: true    # upload the apps that built even if some failed
 
 rpi:
@@ -303,6 +304,32 @@ description flag the current build). The GitHub Actions run also uploads
 `build_logs/` + `build_status.json` as a run artifact. The RPi test job picks
 the newest bundle in the folder automatically (`prepare_rpi_tests.py`).
 
+### Download a single app
+
+With `google_drive.upload_individual_apps: true`, every app (and `chip-tool`) is
+also uploaded as its own file, in an `apps-<branch>-<commit>/` folder next to the
+bundle. Use this when you need only one app. The Python wheels and `install.sh`
+are only in the full bundle, so use the bundle to run the tests or set up an RPi.
+
+To get one app on a Raspberry Pi, without any login:
+
+```bash
+URL=https://raw.githubusercontent.com/KishokG/Matter_CHIP/main/Matter_CI/scripts/get_app.sh
+
+curl -fsSL $URL | bash -s -- --list                    # builds and apps available
+curl -fsSL $URL | bash -s -- chip-lock-app             # from the latest build
+curl -fsSL $URL | bash -s -- chip-lock-app 412ab5fba   # from a specific build
+```
+
+The build email has this command ready with that build's commit. A copy of
+`get_app.sh` is also in the Drive folder.
+
+- An `apps-*` folder is deleted together with its bundle (`keep_history`).
+- The tests use only the bundle, so if the single-app upload fails the job shows
+  a warning and carries on; that build's email then has no single-app section.
+- `get_app.sh` starts from the Drive ID of `LATEST.txt`. Don't delete that file.
+  If it is deleted, put the new file's ID in `LATEST_ID` in `get_app.sh`.
+
 ---
 
 ## Troubleshooting
@@ -366,7 +393,8 @@ sudo ./svc.sh install && sudo ./svc.sh start       # drop 'sudo' on the Mac mini
 | `docker/build_image.sh` | Mac mini | One-time image build helper |
 | `docker/build_inside_container.sh` | container | The nightly build (SDK prep → discover → build → collect) |
 | `scripts/discover_targets.py` | container / RPi | Resolve apps (source/binary/gn-args) from the SDK |
-| `scripts/upload_artifacts.py` | Mac mini | Bundle `~/matter-output` → Google Drive |
+| `scripts/upload_artifacts.py` | Mac mini | Bundle `~/matter-output` → Google Drive, plus each app as a single file |
+| `scripts/get_app.sh` | any user's RPi | Download one app from Google Drive (no login) |
 | `scripts/notify.py` | Mac mini | HTML email notification |
 | `scripts/prepare_rpi_tests.py` | RPi | Download bundle → checkout SDK → place binaries + install wheels |
 | `scripts/fetch_test_commands.py` | RPi | Pull TC commands from Google Sheet |
