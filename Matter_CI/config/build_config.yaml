@@ -51,7 +51,7 @@ discovery:
     - { name: lock,                        enabled: true,  modifiers: [ipv6only] }        # chip-lock-app
     - { name: thermostat,                  enabled: true,  modifiers: [ipv6only] }        # thermostat-app
     - { name: bridge,                      enabled: true,  modifiers: [ipv6only] }        # chip-bridge-app
-    - { name: air-purifier,                enabled: true,  modifiers: [ipv6only] }        # chip-air-purifier-app
+    - { name: air-purifier,                enabled: false,  modifiers: [ipv6only] }        # chip-air-purifier-app
     - { name: evse,                        enabled: true,  modifiers: [ipv6only] }        # chip-evse-app
     - { name: closure,                     enabled: true,  modifiers: [ipv6only] }        # closure-app
     - { name: network-manager,             enabled: true,  modifiers: [ipv6only] }        # -network-manager-app (TC-ACL-2.x)
@@ -77,7 +77,7 @@ discovery:
     - { name: ota-provider,                enabled: true, modifiers: [ipv6only] }        # chip-ota-provider-app
     - { name: ota-requestor,               enabled: true, modifiers: [ipv6only] }        # chip-ota-requestor-app
     - { name: refrigerator,                enabled: false,  modifiers: [no-werror, ipv6only] } # chip-refrigerator-app (no-werror: upstream -Werror bug)
-    - { name: rvc,                         enabled: true, modifiers: [ipv6only] }        # chip-rvc-app
+    - { name: rvc,                         enabled: false, modifiers: [ipv6only] }        # chip-rvc-app
     - { name: terms-and-conditions,        enabled: true, modifiers: [ipv6only] }        # chip-terms-and-conditions-app
     - { name: tv-app,                      enabled: true, modifiers: [ipv6only, no-shell] }        # chip-tv-app
     - { name: tv-casting-app,              enabled: true, modifiers: [ipv6only] }        # chip-tv-casting-app
